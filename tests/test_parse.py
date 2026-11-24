@@ -52,7 +52,7 @@ def main():
     rpt = 0.2
 
     print("wind + rain-rate (msg type 5), iss channel 1")
-    line = make_line([0x50, 0x20, 0x30, 0xFF, 0x75, 0x00], channel=1)
+    line = make_line([0x50, 0x20, 0x30, 0xFF, 0x71, 0x00], channel=1)
     d = stick.parse_readings(line, rpt)
     check('channel', d.get('channel') == 1, d.get('channel'))
     check('wind_speed present', 'wind_speed' in d, d.get('wind_speed'))
@@ -143,11 +143,11 @@ def main():
             check('survived %r' % bad, False, '%s: %s' % (type(e).__name__, e))
 
     print("frequency offset (meteoRX) is parsed when present")
-    line = make_line([0x50, 0x20, 0x30, 0xFF, 0x75, 0x00], channel=1, fei=-3)
+    line = make_line([0x50, 0x20, 0x30, 0xFF, 0x71, 0x00], channel=1, fei=-3)
     d = stick.parse_readings(line, rpt)
     check('rf_fei', d.get('rf_fei') == -3, d.get('rf_fei'))
     check('rf_signal with fei', d.get('rf_signal') == -65, d.get('rf_signal'))
-    line = make_line([0x50, 0x20, 0x30, 0xFF, 0x75, 0x00], channel=1)
+    line = make_line([0x50, 0x20, 0x30, 0xFF, 0x71, 0x00], channel=1)
     d = stick.parse_readings(line, rpt)
     check('no rf_fei without the field', 'rf_fei' not in d, d.get('rf_fei'))
 

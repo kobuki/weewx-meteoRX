@@ -59,7 +59,7 @@ import weewx.wxformulas
 from weewx.crc16 import crc16
 
 DRIVER_NAME = 'Meteostick'
-DRIVER_VERSION = '2026110701'
+DRIVER_VERSION = '2026112401'
 
 # minimum weewx version this driver supports
 REQUIRED_WEEWX = "5.0"
@@ -399,6 +399,10 @@ class Meteostick:
     MAX_RF_SENSITIVITY = 125
     MAX_AFC = 50
     SPIKE_THRESHOLD = 10
+    # VP2 packet types whose byte 4 carries wind bits: bit 1 is the lowest bit of the 9-bit wind direction,
+    # bit 2 means no anemometer
+    WIND_BYTE4_TYPES = (0x4, 0x5, 0x6, 0x8, 0x9, 0xA, 0xC, 0xE)
+    WINDCAL_DIRS = 361  # windcal.dat: corrected mph for raw mph 0..255 x direction 0..360 degrees
     SPIKE_DIFFERENCE = 40  # currently unused
     SPIKE_RATIO = 3.0
 
@@ -441,6 +445,9 @@ class Meteostick:
         windcal_file = open(windcal_filename, 'rb')
         self.windcal_tab = bytearray(windcal_file.read())
         windcal_file.close()
+        if len(self.windcal_tab) != 256 * self.WINDCAL_DIRS:
+            raise weewx.ViolatedPrecondition("wind calibration file %s has %d bytes instead of %d" %
+                                             (windcal_filename, len(self.windcal_tab), 256 * self.WINDCAL_DIRS))
         loginf('using wind calibration file %s' % windcal_filename)
         self.lastWindRaw = -1  # for wind gust spike filtering
 
@@ -826,7 +833,9 @@ class Meteostick:
                 # I 101 E0 0 0 4E 5 0 72 61  -68 2562440 68 (no sensor)
                 wind_speed_raw = pkt[1]
                 wind_dir_raw = pkt[2]
-                if not (wind_speed_raw == 0 and wind_dir_raw == 0):
+                wind_byte4 = pkt[4] if (pkt[0] >> 4) in self.WIND_BYTE4_TYPES else 0
+                no_anemometer = station_type == 'vp2' and wind_byte4 & 0x04
+                if not no_anemometer and not (wind_speed_raw == 0 and wind_dir_raw == 0):
                     """ The Vantage Pro and Pro2 stations measure
                     the wind direction with a potentiometer. This type has
                     a fairly big dead band around North. The Vantage
@@ -848,19 +857,15 @@ class Meteostick:
                     else:
                         self.lastWindRaw = wind_speed_raw
 
-                        # Vantage Pro and Pro2
-                        if wind_dir_raw == 0:
-                            wind_dir_pro = 360.0
-                        elif wind_dir_raw == 255:
-                            wind_dir_pro = 355.0
-                        else:
-                            wind_dir_pro = 9.0 + (wind_dir_raw - 1) * 341.0 / 253.0
+                        # Vantage Pro and Pro2: 9-bit direction, as the console converts it
+                        wind_dir_raw9 = wind_dir_raw * 2 + ((wind_byte4 >> 1) & 1)
+                        wind_dir_pro = self.calc_wind_dir_pro(wind_dir_raw9)
 
                         # Vantage Vue
                         wind_dir_vue = wind_dir_raw * 1.40625 + 0.3
 
-                        # wind error correction is by raw byte values
-                        wind_speed_ec = round(self.calc_wind_speed_ec(wind_speed_raw, wind_dir_raw))
+                        # wind speed correction by raw speed and direction
+                        wind_speed_ec = self.calc_wind_speed_ec(wind_speed_raw, wind_dir_pro)
 
                         data['wind_speed_ec'] = wind_speed_ec
                         data['wind_speed_raw'] = wind_speed_raw
@@ -872,9 +877,9 @@ class Meteostick:
                             data['wind_dir'] = wind_dir_vue
                             data['wind_speed'] = wind_speed_raw * MPH_TO_MPS
 
-                        dbg_parse(2, "WS=%s WD=%s WS_raw=%s WS_ec=%s WD_raw=%s WD_pro=%s WD_vue=%s" %
-                                  (data['wind_speed'], data['wind_dir'],
-                                   wind_speed_raw, wind_speed_ec, wind_dir_raw, wind_dir_pro, wind_dir_vue))
+                        dbg_parse(2, "WS=%s WD=%s WS_raw=%s WS_ec=%s WD_raw=%s WD_raw9=%s WD_pro=%s WD_vue=%s" %
+                                  (data['wind_speed'], data['wind_dir'], wind_speed_raw, wind_speed_ec,
+                                   wind_dir_raw, wind_dir_raw9, wind_dir_pro, wind_dir_vue))
 
                 # data from both iss sensors and extra sensors on
                 # Anemometer Transport Kit
@@ -1123,14 +1128,21 @@ class Meteostick:
         logdbg("correct_rh_in: old_temp: %f, new_temp: %f, old_rh: %f, new_rh: %f" % (temp, new_temp, rh, new_rh))
         return new_rh
 
-    # Use lookup table to correct raw wind speed errors
-    def calc_wind_speed_ec(self, raw_mph, raw_angle):
+    # Wind direction in degrees from the 9-bit raw value of a Vantage Pro/Pro2 ISS: 360 at the potentiometer's
+    # dead band (0), 5..355 otherwise
+    @staticmethod
+    def calc_wind_dir_pro(raw9):
+        if raw9 == 0:
+            return 360
+        if raw9 == 1:
+            return 5
+        if raw9 >= 510:
+            return 355
+        return int((raw9 - 1) / 509.4 * 344.0 + 8.0 + 0.5)
 
-        # some sanitization: no corrections needed under 3 and no values exist above 150 mph
-        if raw_mph < 3 or raw_mph > 150:
-            return raw_mph
-
-        return self.windcal_tab[(raw_mph - 1) * 256 + raw_angle]
+    # Corrected wind speed in mph from the lookup table, by raw mph and direction in degrees
+    def calc_wind_speed_ec(self, raw_mph, wind_dir):
+        return self.windcal_tab[raw_mph * self.WINDCAL_DIRS + int(wind_dir)]
 
     @staticmethod
     def calculate_thermistor_temp(temp_raw):

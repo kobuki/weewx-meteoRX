@@ -1,3 +1,13 @@
+2026112401 24nov2026
+* wind direction from the 9-bit raw value (byte 2 and bit 1 of byte 4) with
+  the console's conversion: whole degrees, 5-355 and 360 for north, at about
+  0.7 degree resolution instead of 1.35
+* wind speed correction as the console computes it, by raw speed and the
+  direction in degrees, for all speeds (it used to start at 3 mph and stop at
+  150); windcal.dat now holds the corrected mph for raw 0-255 mph and 0-360
+  degrees
+* packets with bit 2 of byte 4 set (no anemometer) carry no wind data
+
 2026110701 07nov2026
 * reset sends a bare line end before the reset command, and sends the reset
   again if the receiver answers it with an error: line noise from the host
