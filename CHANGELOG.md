@@ -4,9 +4,10 @@ The entries follow the driver version logged at startup (`driver version is YYYY
 
 ## 2026112401, 2026-11-24
 
-- Wind direction from the 9-bit raw value (byte 2 and bit 1 of byte 4) with the console's conversion: whole degrees, 5-355 and 360 for north, at about 0.7 degree resolution instead of 1.35.
-- Wind speed correction as the console computes it, by raw speed and the direction in degrees, for all speeds (it used to start at 3 mph and stop at 150); windcal.dat now holds the corrected mph for raw 0-255 mph and 0-360 degrees.
-- Packets with bit 2 of byte 4 set (no anemometer) carry no wind data.
+- Changed: the wind direction is decoded from 9 bits (byte 2 and bit 1 of byte 4) and converted to whole degrees as the console does: 5-355, and 360 for north. Resolution is about 0.7 degrees instead of 1.35.
+- Changed: the wind speed correction is the console's, for all speeds (it covered 3-150 mph only). windcal.dat holds the corrected mph for raw 0-255 mph and 0-360 degrees; a windcal.dat in the old format stops the driver at startup.
+- Fixed: the corrected wind speed differed from the console's by 1-3 mph for winds from about 165-175 degrees, and the direction by up to 1.5 degrees.
+- Fixed: packets flagged as having no anemometer (byte 4, bit 2) no longer give wind data.
 
 ## 2026110701, 2026-11-07
 
