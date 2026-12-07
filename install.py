@@ -1,5 +1,5 @@
-# installer for the meteoRX / meteostick driver
-# Copyright 2016 Matthew Wall
+# Installer for the meteoRX / meteostick driver
+# Copyright 2016 Matthew Wall and the contributors
 # Distributed under the terms of the GNU Public License (GPLv3)
 
 import weewx
@@ -18,10 +18,8 @@ def loader():
 class MeteostickInstaller(ExtensionInstaller):
     def __init__(self):
         super(MeteostickInstaller, self).__init__(
-            version="2026110701",
+            version="2026120701",
             name='meteostick',
-            description='Collect data from meteostick via serial port',
-            author="Matthew Wall",
-            author_email="mwall@users.sourceforge.net",
-            files=[('bin/user', ['bin/user/meteostick.py', 'bin/user/windcal.dat'])]
+            description='Collect data from meteostick-like devices via serial port',
+            files=[('bin/user', ['bin/user/meteostick.py'])]
             )

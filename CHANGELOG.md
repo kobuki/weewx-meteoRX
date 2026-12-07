@@ -2,6 +2,24 @@
 
 The entries follow the driver version logged at startup (`driver version is YYYYMMDDNN`).
 
+## 2026120701, 2026-12-07
+
+The sensor conversions follow the Davis console.
+
+- Fixed: the rain counter restarting at 0x80 after a transmitter reset was counted as up to 127 tips; the tips since the restart are counted now. A jump of 81 tips or more is ignored and logged.
+- Fixed: soil moisture was temperature-compensated too weakly: up to 57 cb low at 5 °C and 23 cb high at 35 °C. It is the console's formula now, 0-200 cb in whole numbers.
+- Fixed: negative digital outside temperatures were 0.1 °F too high, and -0.1 °F and -0.4 °F were dropped as no-sensor values.
+- Fixed: a rain rate packet with a zero time between tips is ignored; it failed with a division by zero and was logged as a parse error.
+- Fixed: typo in the log warning for a channel without data ("reveived").
+- Added: optional `rain_channel` setting for a standalone rain station; the rain rate and rain counter are read from that channel only, and its battery is reported as `bat_rain`. The default is the ISS channel, 0 = no rain gauge.
+- Added: a shorted thermistor input (above 117 °C) gives no value and is logged at most hourly per input.
+- Changed: thermistor temperatures (leaf/soil, analog ISS and temperature stations) are calculated with the Steinhart-Hart equation of the 10 kOhm Type II thermistor with a 20 kOhm pull-up. Analog ISS temperatures use all 12 bits, solar radiation too.
+- Changed: UV index is raw / 51.125 as on the console (was raw / 50, 2.2 % higher).
+- Changed: leaf wetness is the console's 0-15 in whole steps; raw values below 100 are no sensor.
+- Changed: no-sensor and range limits as on the console: UV from raw 1015, solar from raw 4060, humidity from raw 1001 on current sensors.
+- Changed: message type 3, which some ISS send in every 60th slot, is logged at debug level and ignored as on the console.
+- Changed: the wind speed correction is calculated in the driver from 16 direction points and its low-speed term; windcal.dat is no longer installed or read (the corrected speeds are the same). A windcal.dat left from an earlier version is not used and can be deleted.
+
 ## 2026112401, 2026-11-24
 
 - Changed: the wind direction is decoded from 9 bits (byte 2 and bit 1 of byte 4) and converted to whole degrees as the console does: 5-355, and 360 for north. Resolution is about 0.7 degrees instead of 1.35.

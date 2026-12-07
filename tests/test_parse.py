@@ -60,12 +60,43 @@ def main():
     check('rain_rate present', 'rain_rate' in d, d.get('rain_rate'))
     check('rf_signal', d.get('rf_signal') == -65, d.get('rf_signal'))
 
+    print("wind speed correction (raw mph, degrees -> mph)")
+    ec = Meteostick.calc_wind_speed_ec
+    for raw_mph, deg, want in ((30, 0, 31), (100, 167, 116), (40, 196, 36), (20, 175, 22), (200, 183, 184),
+                               (79, 92, 81), (80, 92, 82), (0, 167, 0), (255, 0, 255), (255, 167, 255)):
+        check('%d mph at %d deg -> %d' % (raw_mph, deg, want), ec(raw_mph, deg) == want, ec(raw_mph, deg))
+
     print("outside temperature (msg type 8), digital sensor")
     line = make_line([0x80, 0x00, 0x00, 0x33, 0x8D, 0x00], channel=1)
     d = stick.parse_readings(line, rpt)
     check('temperature present', 'temperature' in d, d.get('temperature'))
     check('temperature sane', 'temperature' in d and -60 < d['temperature'] < 70,
           d.get('temperature'))
+    for b3, b4, want_f in ((0xFF, 0x08, -1.6), (0xFF, 0xF8, -0.1), (0xFF, 0xC8, -0.4)):
+        line = make_line([0x80, 0x00, 0x00, b3, b4, 0x00], channel=1)
+        d = stick.parse_readings(line, rpt)
+        check('digital %.1f F (two\'s complement)' % want_f,
+              abs(d.get('temperature', 99) - (want_f - 32) * 5 / 9) < 1e-9, d.get('temperature'))
+    line = make_line([0x81, 0x00, 0x00, 0xFF, 0xC3, 0x00], channel=1)
+    d = stick.parse_readings(line, rpt)
+    check('analog no sensor (FF C3) gives no temperature', 'temperature' not in d, d.get('temperature'))
+    line = make_line([0x81, 0x00, 0x00, 0x59, 0x45, 0x00], channel=1)
+    d = stick.parse_readings(line, rpt)
+    check('analog 0x594 = 23.45 C', abs(d.get('temperature', 99) - 23.45) < 0.01,
+          d.get('temperature'))
+    line = make_line([0x81, 0x00, 0x00, 0x55, 0x51, 0x00], channel=1)
+    d = stick.parse_readings(line, rpt)
+    check('analog 0x555 (10 kOhm) = 25.00 C', abs(d.get('temperature', 99) - 25.0) < 0.01, d.get('temperature'))
+    line = make_line([0x81, 0x00, 0x00, 0x01, 0x05, 0x00], channel=1)
+    d = stick.parse_readings(line, rpt)
+    check('analog shorted (raw 0x010) gives no temperature', 'temperature' not in d, d.get('temperature'))
+    tt = Meteostick.thermistor_temp
+    check('12-bit limits: 83 short, 84 ~117 C, 4086 ~-82 C, 4087 open',
+          tt(83, 0xFFF) is None and 116 < tt(84, 0xFFF) < 118 and -83 < tt(4086, 0xFFF) < -81
+          and tt(4087, 0xFFF) is None, (tt(84, 0xFFF), tt(4086, 0xFFF)))
+    check('10-bit limits: 20 short, 21 ~117 C, 1014 ~-66 C, 1015 open',
+          tt(20, 0x3FF) is None and 116 < tt(21, 0x3FF) < 118 and -67 < tt(1014, 0x3FF) < -65
+          and tt(1015, 0x3FF) is None, (tt(21, 0x3FF), tt(1014, 0x3FF)))
 
     print("outside humidity (msg type A)")
     line = make_line([0xA0, 0x00, 0x00, 0xC9, 0x3D, 0x00], channel=1)
@@ -78,6 +109,31 @@ def main():
     line = make_line([0xE0, 0x00, 0x00, 0x05, 0x05, 0x00], channel=1)
     d = stick.parse_readings(line, rpt)
     check('rain_count', d.get('rain_count') == 5, d.get('rain_count'))
+    line = make_line([0xE1, 0x00, 0xDB, 0x80, 0x03, 0x00], channel=2)
+    d = stick.parse_readings(line, rpt)
+    check('no rain_count from the anemometer station', 'rain_count' not in d, d)
+
+    print("rain_channel: standalone rain station on channel 6, none, transmitter mask")
+    check('rain_channel defaults to the ISS', stick.channels['rain'] == 1, stick.channels['rain'])
+    rs = Meteostick(port='/dev/null', iss_channel=1, rain_channel=6)
+    check('rain station channel listened to', rs.transmitters == 0x21, '%02x' % rs.transmitters)
+    d = rs.parse_readings(make_line([0xE5, 0x00, 0x00, 0x07, 0x05, 0x00], channel=6), rpt)
+    check('rain_count from the rain station', d.get('rain_count') == 7, d)
+    check('rain station battery', d.get('bat_rain') == 0 and 'bat_iss' not in d, d)
+    d = rs.parse_readings(make_line([0x55, 0x00, 0x00, 0xFF, 0x75, 0x00], channel=6), rpt)
+    check('rain_rate from the rain station', d.get('rain_rate') == 0, d)
+    d = rs.parse_readings(make_line([0xE0, 0x00, 0x00, 0x05, 0x05, 0x00], channel=1), rpt)
+    check('no rain_count from the ISS then', 'rain_count' not in d, d)
+    d = rs.parse_readings(make_line([0x50, 0x20, 0x30, 0xFF, 0x71, 0x00], channel=1), rpt)
+    check('no rain_rate from the ISS then', 'rain_rate' not in d and 'wind_speed' in d, d)
+    rn = Meteostick(port='/dev/null', iss_channel=1, rain_channel=0)
+    d = rn.parse_readings(make_line([0xE0, 0x00, 0x00, 0x05, 0x05, 0x00], channel=1), rpt)
+    check('rain_channel 0: no rain', 'rain_count' not in d, d)
+    try:
+        Meteostick(port='/dev/null', rain_channel=9)
+        check('rain_channel 9 rejected', False)
+    except ValueError:
+        check('rain_channel 9 rejected', True)
 
     print("solar radiation (msg type 6)")
     line = make_line([0x60, 0x00, 0x00, 0xDB, 0x00, 0x43], channel=1)
@@ -88,12 +144,23 @@ def main():
     line = make_line([0x40, 0x00, 0x00, 0x12, 0x45, 0x00], channel=1)
     d = stick.parse_readings(line, rpt)
     check('uv present', 'uv' in d, d.get('uv'))
+    check('uv raw 73 / 51.125', abs(d.get('uv', 0) - 73 / 51.125) < 1e-9, d.get('uv'))
 
     print("leaf/soil station (msg type F, soil moisture) on channel 3")
     line = make_line([0xF2, 0x09, 0x1A, 0x55, 0xC0, 0x00], channel=3)
     d = stick.parse_readings(line, rpt)
     check('soil_temp_1', 'soil_temp_1' in d, d.get('soil_temp_1'))
     check('soil_moisture_1', 'soil_moisture_1' in d, d.get('soil_moisture_1'))
+    line = make_line([0xF2, 0x09, 0x7D, 0xFF, 0x00, 0xC0], channel=3)
+    d = stick.parse_readings(line, rpt)
+    check('soil raw 500 without temperature = 63 cb', d.get('soil_moisture_1') == 63, d.get('soil_moisture_1'))
+    check('no soil_temp_1 for an open input', 'soil_temp_1' not in d, d.get('soil_temp_1'))
+    line = make_line([0xF2, 0x0A, 0xE1, 0xFF, 0x00, 0xC0], channel=3)
+    d = stick.parse_readings(line, rpt)
+    check('leaf wetness raw 900 = 4', d.get('leaf_wetness_1') == 4, d.get('leaf_wetness_1'))
+    line = make_line([0xF2, 0x2A, 0x00, 0xFF, 0x40, 0xC0], channel=3)
+    d = stick.parse_readings(line, rpt)
+    check('leaf wetness no sensor', 'leaf_wetness_2' not in d, d)
 
     print("repeater packet (crc bytes swapped out to positions 8/9)")
     line = make_line([0xE0, 0x00, 0x00, 0x07, 0x05, 0x00], channel=1, repeater=True)
@@ -191,8 +258,12 @@ def main():
     check('first packet rain is 0', p['rain'] == 0.0, p['rain'])
     p = drv._data_to_packet({'rain_count': 12, 'temperature': 20.0})
     check('rain delta', abs(p['rain'] - 0.4) < 1e-9, p['rain'])
-    p = drv._data_to_packet({'rain_count': 2, 'temperature': 20.0})
-    check('wraparound', abs(p['rain'] - (118 * rpt)) < 1e-9, p['rain'])
+    for count, tips, label in ((126, 0, 'jump of 114 ignored'), (2, 4, 'wraparound 0x7E -> 0x02'),
+                               (0x80, 0, 'transmitter restart (0x80)'), (0x81, 1, 'first tip after restart'),
+                               (0xFE, 0, 'jump of 125 ignored'), (0x01, 3, '0xFE -> 0x01'),
+                               (0x83, 3, 'restart with 3 tips')):
+        p = drv._data_to_packet({'rain_count': count, 'temperature': 20.0})
+        check(label, abs(p['rain'] - tips * rpt) < 1e-9, (p['rain'], tips * rpt))
     check('usUnits set', 'usUnits' in p and 'dateTime' in p)
 
     print("_fmt handles str and bytes")

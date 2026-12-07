@@ -3,6 +3,7 @@
 # Meteostick driver for weewx
 #
 # Copyright 2016 Matthew Wall, Luc Heijst
+# Modified 2016-2026 by the weewx-meteoRX contributors (see CHANGELOG.md)
 #
 # Thanks to Frank Bandle for testing during the development of this driver.
 # Thanks to kobuki for validation, testing, and general sanity checks.
@@ -42,9 +43,9 @@ supports the machine and raw formats.  The raw format provides more data and
 seems to result in higher quality readings, so it is the default.
 """
 
+import bisect
 import logging
 import math
-import os
 import re
 import string
 import time
@@ -59,7 +60,7 @@ import weewx.wxformulas
 from weewx.crc16 import crc16
 
 DRIVER_NAME = 'Meteostick'
-DRIVER_VERSION = '2026112401'
+DRIVER_VERSION = '2026120701'
 
 # minimum weewx version this driver supports
 REQUIRED_WEEWX = "5.0"
@@ -121,23 +122,21 @@ def _fmt(data):
     return ' '.join(['%02x' % x for x in data])
 
 
-# default temperature for soil moisture and leaf wetness sensors that
-# do not have a temperature sensor.
-# Also used to normalize raw values for a standard temperature.
-DEFAULT_SOIL_TEMP = 24  # C
+# Davis thermistor inputs (leaf/soil temperatures, analog ISS and temperature stations): a 10 kOhm "Type II" NTC
+# (10K3A1 / YSI 44006) to ground with a 20 kOhm pull-up, converted with the thermistor's Steinhart-Hart equation.
+THERMISTOR_PULLUP = 20000.0  # Ohm
+THERMISTOR_SH = (1.129241e-3, 2.341077e-4, 8.775468e-8)  # A, B, C: 1/T = A + B ln R + C (ln R)^3, T in K
+THERMISTOR_SHORT_Q = 256  # below raw / full scale * 12500 = 256 (above 117 C): shorted input
+THERMISTOR_LOG_INTERVAL = 3600  # s between log lines about a shorted input, per input
+_thermistor_short_logged = dict()  # input label -> time of the last log line
 
-RAW = 0  # indices of table with raw values
-POT = 1  # indices of table with potentials
+# Wind speed correction: speed error in per mille (positive: the raw speed reads high)
+# at these directions in degrees, linear in between; see calc_wind_speed_ec
+WIND_CORR_DIRS = (0, 7, 18, 40, 54, 92, 110, 151, 167, 183, 196, 201, 214, 251, 278, 323)
+WIND_CORR_PERMILLE = (-4, -10, -12, 3, 4, -23, -26, -4, -139, 87, 116, 116, 34, -20, -26, -3)
 
-# Lookup table for soil_moisture_raw values to get a soil_moisture value based
-# upon a linear formula.  Correction factor = 0.009
-SM_MAP = {RAW: (99.2, 140.1, 218.7, 226.9, 266.8, 391.7, 475.6, 538.2, 596.1, 673.7, 720.1),
-          POT: (0.0,  1.0,   9.0,   10.0,  15.0,  35.0,  55.0,  75.0,  100.0, 150.0, 200.0)}
-
-# Lookup table for leaf_wetness_raw values to get a leaf_wetness value based
-# upon a linear formula.  Correction factor = 0.0
-LW_MAP = {RAW: (857.0, 864.0, 895.0, 911.0, 940.0, 952.0, 991.0, 1013.0),
-          POT: (15.0,  14.0,  5.0,   4.0,   3.0,   2.0,   1.0,   0.0)}
+# Leaf wetness 1-15: the lowest raw value giving 14, 13, ... 0, as the console steps them (raw below 100: no sensor)
+LEAF_WETNESS_STEPS = (861, 865, 869, 873, 876, 880, 884, 887, 891, 895, 899, 916, 947, 977, 1008)
 
 RAW_CHANNEL = 0  # unused channel for the receiver stats in raw format
 
@@ -246,6 +245,18 @@ class MeteostickDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
                     dbg_parse(2, "packet: %s" % packet)
                     yield packet
 
+    @staticmethod
+    def rain_tips(old, new):
+        """Tips between two rain counter bytes, as the console counts them. Bit 7 is set for the first 128 tips
+        after the transmitter restarted its counter at 0x80; after that the counter runs 0x00-0x7F."""
+        if new & 0x80:
+            if old & 0x80 and new >= old:
+                return new - old
+            return new & 0x7F  # restarted
+        if old & 0x80:
+            return new + 128 - (old & 0x7F)  # went on from 0xFF to 0x00
+        return (new - old) % 128
+
     def _data_to_packet(self, data):
         packet = dict()
         # map sensor observations to database field names
@@ -255,13 +266,13 @@ class MeteostickDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
         # convert the rain count to a rain delta measure
         if 'rain_count' in data:
             if self.last_rain_count is not None:
-                rain_count = data['rain_count'] - self.last_rain_count
+                rain_count = self.rain_tips(self.last_rain_count, data['rain_count'])
             else:
                 rain_count = 0
-            # handle rain counter wrap around from 127 to 0
-            if rain_count < 0:
-                loginf("rain counter wraparound detected rain_count=%s" % rain_count)
-                rain_count += 128
+            if rain_count >= 81:  # the console ignores such a jump as an error
+                loginf("rain count jump of %s tips ignored: 0x%02x after 0x%02x"
+                       % (rain_count, data['rain_count'], self.last_rain_count))
+                rain_count = 0
             self.last_rain_count = data['rain_count']
             packet['rain'] = float(rain_count) * self.rain_per_tip
             if DEBUG_RAIN:
@@ -330,7 +341,7 @@ class MeteostickDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
                            % (self.station.rfs, ch, self.rf_stats['missed'][ch]))
             else:
                 self.rf_stats['pctgood'][ch] = None
-                loginf('WARNING: no data reveived for channel number %s' % ch)
+                loginf('WARNING: no data received for channel number %s' % ch)
 
         self.rf_stats['pctgood_total'] = int(float(received_total) / (received_total + missed_total) * 100.0 + 0.5) \
             if received_total + missed_total > 0 else 0
@@ -402,7 +413,6 @@ class Meteostick:
     # VP2 packet types whose byte 4 carries wind bits: bit 1 is the lowest bit of the 9-bit wind direction,
     # bit 2 means no anemometer
     WIND_BYTE4_TYPES = (0x4, 0x5, 0x6, 0x8, 0x9, 0xA, 0xC, 0xE)
-    WINDCAL_DIRS = 361  # windcal.dat: corrected mph for raw mph 0..255 x direction 0..360 degrees
     SPIKE_DIFFERENCE = 40  # currently unused
     SPIKE_RATIO = 3.0
 
@@ -441,14 +451,6 @@ class Meteostick:
         self.intemp_corr = float(cfg.get('intemp_corr', 0))
         loginf('using intemp_corr %f' % self.intemp_corr)
 
-        windcal_filename = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'windcal.dat')
-        windcal_file = open(windcal_filename, 'rb')
-        self.windcal_tab = bytearray(windcal_file.read())
-        windcal_file.close()
-        if len(self.windcal_tab) != 256 * self.WINDCAL_DIRS:
-            raise weewx.ViolatedPrecondition("wind calibration file %s has %d bytes instead of %d" %
-                                             (windcal_filename, len(self.windcal_tab), 256 * self.WINDCAL_DIRS))
-        loginf('using wind calibration file %s' % windcal_filename)
         self.lastWindRaw = -1  # for wind gust spike filtering
 
         channels = dict()  # channel name -> channel id mapping
@@ -459,6 +461,7 @@ class Meteostick:
         channels['temp_hum_2'] = int(cfg.get('temp_hum_2_channel', 0))
         channels['solar'] = int(cfg.get('solar_channel', -1))
         channels['uv'] = int(cfg.get('uv_channel', -1))
+        channels['rain'] = int(cfg.get('rain_channel', channels['iss']))  # 0 = no rain gauge
         self.channels = channels
         idmap = dict()  # channel id -> channel name mapping
         for name, chid in channels.items():
@@ -472,10 +475,11 @@ class Meteostick:
         loginf('using temp_hum_2_channel %s' % channels['temp_hum_2'])
         loginf('using solar_channel %s' % channels['solar'])
         loginf('using uv_channel %s' % channels['uv'])
+        loginf('using rain_channel %s' % channels['rain'])
 
         self.transmitters = Meteostick.ch_to_xmit(
             channels['iss'], channels['anemometer'], channels['leaf_soil'],
-            channels['temp_hum_1'], channels['temp_hum_2'])
+            channels['temp_hum_1'], channels['temp_hum_2'], channels['rain'])
         loginf('using transmitters %02x' % self.transmitters)
 
         self.timeout = 3  # seconds
@@ -483,18 +487,19 @@ class Meteostick:
 
     @staticmethod
     def ch_to_xmit(iss_channel, anemometer_channel, leaf_soil_channel,
-                   temp_hum_1_channel, temp_hum_2_channel):
+                   temp_hum_1_channel, temp_hum_2_channel, rain_channel=0):
         # 0 means not present, the ISS included: any single station type can be used on its own
         transmitters = 0
         for ch in (iss_channel, anemometer_channel, leaf_soil_channel,
-                   temp_hum_1_channel, temp_hum_2_channel):
+                   temp_hum_1_channel, temp_hum_2_channel, rain_channel):
             if not 0 <= ch <= 8:
                 raise ValueError("invalid transmitter channel %s, use 1-8 or 0 for none" % ch)
             if ch != 0:
                 transmitters |= 1 << (ch - 1)
         if transmitters == 0:
             raise ValueError("no transmitter configured: set at least one of iss_channel, "
-                             "anemometer_channel, leaf_soil_channel, temp_hum_1_channel, temp_hum_2_channel")
+                             "anemometer_channel, leaf_soil_channel, temp_hum_1_channel, temp_hum_2_channel, "
+                             "rain_channel")
         return transmitters
 
     @staticmethod
@@ -749,6 +754,7 @@ class Meteostick:
 
     def parse_raw(self, raw, iss_ch, wind_ch, ls_ch, th1_ch, th2_ch, rain_per_tip, station_type):
         data = dict()
+        rain_ch = self.channels['rain']
         parts = Meteostick.get_parts(raw)
         n = len(parts)
 
@@ -816,15 +822,17 @@ class Meteostick:
                 dbg_parse(3, "channel %s missed %s" % (data['channel'], data['rf_missed']))
 
             if data['channel'] == iss_ch or data['channel'] == wind_ch \
-                    or data['channel'] == th1_ch or data['channel'] == th2_ch:
+                    or data['channel'] == th1_ch or data['channel'] == th2_ch or data['channel'] == rain_ch:
                 if data['channel'] == iss_ch:
                     data['bat_iss'] = battery_low
                 elif data['channel'] == wind_ch:
                     data['bat_anemometer'] = battery_low
                 elif data['channel'] == th1_ch:
                     data['bat_th_1'] = battery_low
-                else:
+                elif data['channel'] == th2_ch:
                     data['bat_th_2'] = battery_low
+                else:
+                    data['bat_rain'] = battery_low  # standalone rain station
                 # Each data packet of iss or anemometer contains wind info,
                 # but it is only valid when received from the channel with
                 # the anemometer connected
@@ -904,8 +912,8 @@ class Meteostick:
                     # I 103 41 0 DE FF C3 0 A9 8D  -65 2624976 -38 (no sensor)
                     if data['channel'] == self.channels['uv'] or self.channels['uv'] == -1:
                         uv_raw = ((pkt[3] << 2) + (pkt[4] >> 6)) & 0x3FF
-                        if uv_raw != 0x3FF:
-                            data['uv'] = uv_raw / 50.0
+                        if uv_raw < 0x3F7:  # the console's limit; 0x3FF = no sensor
+                            data['uv'] = uv_raw / 51.125  # the console's 160 / 818 in 0.1 UV index
                             dbg_parse(2, "uv_raw=%04x value=%s" % (uv_raw, data['uv']))
                 elif message_type == 5:
                     # rain rate
@@ -922,7 +930,7 @@ class Meteostick:
                     time_between_tips_raw = ((pkt[4] & 0x30) << 4) + pkt[3]  # typical: 64-1022
                     dbg_parse(2, "time_between_tips_raw=%03x (%s)" %
                               (time_between_tips_raw, time_between_tips_raw))
-                    if data['channel'] == iss_ch:  # rain sensor is present
+                    if data['channel'] == rain_ch and time_between_tips_raw:  # rain sensor present; 0 = no data
                         if time_between_tips_raw == 0x3FF:
                             # no rain
                             rain_rate = 0
@@ -948,9 +956,9 @@ class Meteostick:
                     # I 104 61 0 DB 0 43 0 F4 3B  -66 2624972 121
                     # I 104 60 0 0 FF C5 0 79 DA  -77 2562444 137 (no sensor)
                     if data['channel'] == self.channels['solar'] or self.channels['solar'] == -1:
-                        sr_raw = ((pkt[3] << 2) + (pkt[4] >> 6)) & 0x3FF
-                        if sr_raw < 0x3FE:
-                            data['solar_radiation'] = sr_raw * 1.757936
+                        sr_raw = (pkt[3] << 4) + (pkt[4] >> 4)  # 12 bits
+                        if sr_raw < 0xFDC:  # the console's limit
+                            data['solar_radiation'] = sr_raw * 1800.0 / 4096
                             dbg_parse(2, "solar_radiation_raw=0x%04x value=%s"
                                       % (sr_raw, data['solar_radiation']))
                 elif message_type == 7:
@@ -975,19 +983,17 @@ class Meteostick:
                     # I 104 81 00 DB FF C3 00 AB F8  -66 2624980 125 (no sensor)
                     # I 100 87 00 00 FF F5 00 3F 36  -36 2999560 -5 (no sensor - 2024 transmitter)
                     temp_raw = (pkt[3] << 4) + (pkt[4] >> 4)  # 12-bits temp value
-                    if temp_raw != 0xFFC and temp_raw != 0xFFF:
-                        if pkt[4] & 0x8:
-                            # digital temp sensor - value is twos-complement
-                            temp_raw = -(temp_raw ^ 0xFFF) if pkt[3] & 0x80 else temp_raw
-                            temp_f = temp_raw / 10.0
-                            temp_c = weewx.wxformulas.FtoC(temp_f)  # C
-                            dbg_parse(2, "digital temp_raw=0x%03x temp_f=%s temp_c=%s"
-                                      % (temp_raw, temp_f, temp_c))
-                        else:
-                            # analog sensor (thermistor)
-                            temp_raw >>= 2  # 10-bits temp value
-                            temp_c = Meteostick.calculate_thermistor_temp(temp_raw)
-                            dbg_parse(2, "thermistor temp_raw=0x%03x temp_c=%s" % (temp_raw, temp_c))
+                    if pkt[4] & 0x8:
+                        # digital temp sensor: 12-bit two's complement, 0.1 F
+                        temp_f = (temp_raw - 4096 if temp_raw & 0x800 else temp_raw) / 10.0
+                        temp_c = weewx.wxformulas.FtoC(temp_f)  # C
+                        dbg_parse(2, "digital temp_raw=0x%03x temp_f=%s temp_c=%s"
+                                  % (temp_raw, temp_f, temp_c))
+                    else:
+                        # analog sensor (thermistor), 12 bits; the no-sensor values 0xFFC/0xFFF read as open input
+                        temp_c = Meteostick.thermistor_temp(temp_raw, 0xFFF, 'channel %s temperature' % data['channel'])
+                        dbg_parse(2, "thermistor temp_raw=0x%03x temp_c=%s" % (temp_raw, temp_c))
+                    if temp_c is not None:
                         if data['channel'] == th1_ch:
                             data['temp_1'] = temp_c
                         elif data['channel'] == th2_ch:
@@ -1012,7 +1018,7 @@ class Meteostick:
                     # I 101 A0 00 00 C9 3D 00 2A 87  -76 2562432 54
                     # I 100 A1 00 DB 00 03 00 47 C7  -67 5249932 -130 (no sensor)
                     humidity_raw = ((pkt[4] >> 4) << 8) + pkt[3]
-                    if humidity_raw != 0:
+                    if humidity_raw != 0 and not (pkt[4] & 0x8 and humidity_raw >= 1001):  # the console's limit
                         humidity = humidity_raw / 10.0
                         if data['channel'] == th1_ch:
                             data['humid_1'] = humidity
@@ -1036,16 +1042,16 @@ class Meteostick:
                     # I 103 E0 0 0 5 5 0 9F 3D  -78 2562416 -28
                     # I 101 E1 0 DB 80 3 0 16 8D  -67 5249956 37 (no sensor)
                     rain_count_raw = pkt[3]
-                    """We have seen rain counters wrap around at 127 and
-                    others wrap around at 255.  When we filter the highest
-                    bit, both counter types will wrap at 127.
+                    """The counter starts at 0x80 when the transmitter starts, counts up to 0xFF, then runs
+                    0x00-0x7F; rain_tips() counts the tips between two values as the console does.
                     pkt[5] == 0 is an extra check for bogus packets that pass CRC checks
                     """
-                    if rain_count_raw != 0x80 and pkt[5] == 0:
-                        rain_count = rain_count_raw & 0x7F  # skip high bit
-                        data['rain_count'] = rain_count
-                        dbg_parse(2, "rain_count_raw=0x%02x value=%s" %
-                                  (rain_count_raw, rain_count))
+                    if data['channel'] == rain_ch and pkt[5] == 0:  # other stations send 0x80, no gauge
+                        data['rain_count'] = rain_count_raw
+                        dbg_parse(2, "rain_count_raw=0x%02x" % rain_count_raw)
+                elif message_type == 3:
+                    # sent by some ISS in every 60th slot; the console ignores it
+                    dbg_parse(3, "message type 3 ignored: %s" % _fmt(pkt[1:6]))
                 else:
                     # unknown message type
                     logerr("unknown message type 0x%01x" % message_type)
@@ -1057,28 +1063,22 @@ class Meteostick:
                 if data_type == 0xF:
                     data_subtype = pkt[1] & 0x3
                     sensor_num = ((pkt[1] & 0xe0) >> 5) + 1
-                    temp_c = DEFAULT_SOIL_TEMP
                     temp_raw = ((pkt[3] << 2) + (pkt[5] >> 6)) & 0x3FF
                     potential_raw = ((pkt[2] << 2) + (pkt[4] >> 6)) & 0x3FF
+                    temp_c = Meteostick.thermistor_temp(temp_raw, 0x3FF, '%s %s temperature' % (
+                        'soil' if data_subtype == 1 else 'leaf', sensor_num))  # None: no sensor or shorted
 
                     if data_subtype == 1:
                         # soil moisture
                         # message examples:
                         # I 102 F2 9 1A 55 C0 0 62 E6  -51 2687524 207
                         # I 104 F2 29 FF FF C0 C0 F1 EC  -52 2687408 124 (no sensor)
-                        if pkt[3] != 0xFF:
-                            # soil temperature
-                            temp_c = Meteostick.calculate_thermistor_temp(temp_raw)
+                        if temp_c is not None:
                             data['soil_temp_%s' % sensor_num] = temp_c
                             dbg_parse(2, "soil_temp_%s=%s 0x%03x" %
                                       (sensor_num, temp_c, temp_raw))
-                        if pkt[2] != 0xFF:
-                            # soil moisture potential
-                            # Lookup soil moisture potential in SM_MAP
-                            norm_fact = 0.009  # Normalize potential_raw
-                            soil_moisture = Meteostick.lookup_potential(
-                                "soil_moisture", norm_fact,
-                                potential_raw, temp_c, SM_MAP)
+                        soil_moisture = Meteostick.soil_moisture(potential_raw, temp_c)
+                        if soil_moisture is not None:
                             data['soil_moisture_%s' % sensor_num] = soil_moisture
                             dbg_parse(2, "soil_moisture_%s=%s 0x%03x" %
                                       (sensor_num, soil_moisture, potential_raw))
@@ -1087,19 +1087,12 @@ class Meteostick:
                         # message examples:
                         # I 100 F2 A D4 55 80 0 90 6  -53 2687516 -121
                         # I 101 F2 2A 0 FF 40 C0 4F 5  -52 2687404 43 (no sensor)
-                        if pkt[3] != 0xFF:
-                            # leaf temperature
-                            temp_c = Meteostick.calculate_thermistor_temp(temp_raw)
+                        if temp_c is not None:
                             data['leaf_temp_%s' % sensor_num] = temp_c
                             dbg_parse(2, "leaf_temp_%s=%s 0x%03x" %
                                       (sensor_num, temp_c, temp_raw))
-                        if pkt[2] != 0:
-                            # leaf wetness potential
-                            # Lookup leaf wetness potential in LW_MAP
-                            norm_fact = 0.0  # Do not normalize potential_raw
-                            leaf_wetness = Meteostick.lookup_potential(
-                                "leaf_wetness", norm_fact,
-                                potential_raw, temp_c, LW_MAP)
+                        if potential_raw >= 100:  # below: no sensor
+                            leaf_wetness = 15 - bisect.bisect_right(LEAF_WETNESS_STEPS, potential_raw)
                             data['leaf_wetness_%s' % sensor_num] = leaf_wetness
                             dbg_parse(2, "leaf_wetness_%s=%s 0x%03x" %
                                       (sensor_num, leaf_wetness, potential_raw))
@@ -1140,82 +1133,51 @@ class Meteostick:
             return 355
         return int((raw9 - 1) / 509.4 * 344.0 + 8.0 + 0.5)
 
-    # Corrected wind speed in mph from the lookup table, by raw mph and direction in degrees
-    def calc_wind_speed_ec(self, raw_mph, wind_dir):
-        return self.windcal_tab[raw_mph * self.WINDCAL_DIRS + int(wind_dir)]
+    @staticmethod
+    def calc_wind_speed_ec(raw_mph, wind_dir):
+        """Corrected wind speed in whole mph (0-255) from the raw mph (0-255) and the direction in degrees (0-360):
+        a speed error in per mille by direction, linear between the points of WIND_CORR_DIRS / WIND_CORR_PERMILLE
+        (wrapping from the last point to 360 = 0 degrees), with an extra term below 80 mph"""
+        if raw_mph == 0 or wind_dir > 360:
+            return raw_mph
+        i = bisect.bisect_right(WIND_CORR_DIRS, wind_dir)  # 1..16: wind_dir lies in [DIRS[i-1], DIRS[i])
+        d0, v0 = WIND_CORR_DIRS[i - 1], WIND_CORR_PERMILLE[i - 1]
+        d1, v1 = (WIND_CORR_DIRS[i], WIND_CORR_PERMILLE[i]) if i < len(WIND_CORR_DIRS) else (360, WIND_CORR_PERMILLE[0])
+        f = (v0 + (wind_dir - d0) * (v1 - v0) / float(d1 - d0)) / 1000.0
+        if raw_mph < 80:
+            f -= (80 - raw_mph) * (80 - raw_mph) / 81.0 / 1000.0
+        return min(int(raw_mph / (1.0 + f) + 0.5), 255)
 
     @staticmethod
-    def calculate_thermistor_temp(temp_raw):
-        """ Decode the raw thermistor temperature, then calculate the actual
-        thermistor temperature and the leaf_soil potential, using Davis' formulas.
-        see: https://github.com/cmatteri/CC1101-Weather-Receiver/wiki/Soil-Moisture-Station-Protocol
-        :param temp_raw: raw value from sensor for leaf wetness and soil moisture
-        """
-
-        # Convert temp_raw to a resistance (R) in kiloOhms
-        a = 18.81099
-        b = 0.0009988027
-        r = a / (1.0 / temp_raw - b) / 1000  # k ohms
-
-        # Steinhart-Hart parameters
-        s1 = 0.002783573
-        s2 = 0.0002509406
-        try:
-            thermistor_temp = 1 / (s1 + s2 * math.log(r)) - 273
-            dbg_parse(3, 'r (k ohm) %s temp_raw %s thermistor_temp %s' %
-                      (r, temp_raw, thermistor_temp))
-            return thermistor_temp
-        except (ValueError, TypeError) as e:
-            logerr('thermistor_temp failed for temp_raw %s r (k ohm) %s, error: %s' % (temp_raw, r, e))
-        return DEFAULT_SOIL_TEMP
+    def thermistor_temp(raw, full_scale, label='thermistor'):
+        """Temperature in C of a Davis thermistor input (raw of full_scale), or None for an open input (no sensor,
+        the console's limit) or a shorted one (logged at most hourly per label)"""
+        if raw >= full_scale - 8:
+            return None
+        if raw * 12500.0 / full_scale < THERMISTOR_SHORT_Q:
+            now = time.time()
+            if now - _thermistor_short_logged.get(label, 0) >= THERMISTOR_LOG_INTERVAL:
+                _thermistor_short_logged[label] = now
+                loginf("%s: shorted or out-of-range thermistor input (raw 0x%03x of 0x%03x), no value"
+                       % (label, raw, full_scale))
+            return None
+        x = float(raw) / full_scale
+        ln_r = math.log(THERMISTOR_PULLUP * x / (1 - x))
+        a, b, c = THERMISTOR_SH
+        return 1.0 / (a + b * ln_r + c * ln_r ** 3) - 273.15
 
     @staticmethod
-    def lookup_potential(sensor_name, norm_fact, sensor_raw, sensor_temp, lookup):
-        """Look up potential based upon a normalized raw value (i.e. temp corrected
-        for DEFAULT_SOIL_TEMP) and a linear function between two points in the
-        lookup table.
-        :param lookup: a table with both sensor_raw_norm values and corresponding
-                       potential values. the table is composed for a specific
-                       norm-factor.
-        :param sensor_temp: sensor temp in C
-        :param sensor_raw: sensor raw potential value
-        :param norm_fact: temp correction factor for normalizing sensor-raw values
-        :param sensor_name: string used in debug messages
-        """
-
-        # normalize raw value for standard temperature (DEFAULT_SOIL_TEMP)
-        sensor_raw_norm = sensor_raw * (1 + norm_fact * (sensor_temp - DEFAULT_SOIL_TEMP))
-
-        numcols = len(lookup[RAW])
-        if sensor_raw_norm >= lookup[RAW][numcols - 1]:
-            potential = lookup[POT][numcols - 1]  # preset potential to last value
-            dbg_parse(2, "%s: temp=%s fact=%s raw=%s norm=%s potential=%s >= RAW=%s" %
-                      (sensor_name, sensor_temp, norm_fact, sensor_raw,
-                       sensor_raw_norm, potential, lookup[RAW][numcols - 1]))
-        else:
-            potential = lookup[POT][0]  # preset potential to first value
-            # lookup sensor_raw_norm value in table
-            for x in range(0, numcols):
-                if sensor_raw_norm < lookup[RAW][x]:
-                    if x == 0:
-                        # 'pre zero' phase; potential = first value
-                        dbg_parse(2, "%s: temp=%s fact=%s raw=%s norm=%s potential=%s < RAW=%s" %
-                                  (sensor_name, sensor_temp, norm_fact, sensor_raw,
-                                   sensor_raw_norm, potential, lookup[RAW][0]))
-                        break
-                    else:
-                        # determine the potential value
-                        potential_per_raw = \
-                            (lookup[POT][x] - lookup[POT][x - 1]) / (lookup[RAW][x] - lookup[RAW][x - 1])
-                        potential_offset = (sensor_raw_norm - lookup[RAW][x - 1]) * potential_per_raw
-                        potential = lookup[POT][x - 1] + potential_offset
-                        dbg_parse(2, "%s: temp=%s fact=%s raw=%s norm=%s potential=%s RAW=%s to %s POT=%s to %s " %
-                                  (sensor_name, sensor_temp, norm_fact, sensor_raw,
-                                   sensor_raw_norm, potential,
-                                   lookup[RAW][x - 1], lookup[RAW][x],
-                                   lookup[POT][x - 1], lookup[POT][x]))
-                        break
-        return potential
+    def soil_moisture(raw, temp_c):
+        """Soil moisture in cb (0-200) from the raw value and the sensor's temperature (None: not compensated), as
+        the console calculates it, or None for no sensor"""
+        if raw >= 0x3FC:
+            return None
+        x = 3.0 * raw / 1023
+        y = 15 * (x - 0.42) / (3 - x)
+        if temp_c is not None:  # 1 % per degree F from 75 F, in whole degrees
+            y *= 1 + 0.01 * (int(round(temp_c * 9 / 5 + 32)) - 75)
+        cb = 0.068 * y * y + 5.2225 * y + 2.3758
+        return 0 if cb < 0 else 200 if cb >= 200 else int(cb + 0.5)
 
 
 class MeteostickConfEditor(weewx.drivers.AbstractConfEditor):
@@ -1247,6 +1209,9 @@ class MeteostickConfEditor(weewx.drivers.AbstractConfEditor):
     # -1 means autodetect from data packets (default); 0 means no sensor at all; 1..8 sets the station
     solar_channel = 0
     uv_channel = 0
+    # the station with the rain gauge, 0 = none; default: the ISS channel. Set it for
+    # a standalone rain station; its battery is bat_rain, map it in [[sensor_map]].
+    # rain_channel = 1
 
     # Rain bucket type: 0 is 0.01 inch per tip, 1 is 0.2 mm per tip
     rain_bucket_type = 1
@@ -1397,6 +1362,8 @@ if __name__ == '__main__':
                         type=int, help='channel for solar sensor', default=-1)
     parser.add_argument('--uv-channel', dest='c_uv', metavar='UV_CHANNEL',
                         type=int, help='channel for UV sensor', default=-1)
+    parser.add_argument('--rain-channel', dest='c_rain', metavar='RAIN_CHANNEL',
+                        type=int, help='channel for the rain gauge (default: the ISS channel)')
     opts = parser.parse_args()
 
     if opts.version:
@@ -1412,6 +1379,7 @@ if __name__ == '__main__':
                     temp_hum_2_channel=int(opts.c_th2),
                     solar_channel=int(opts.c_solar),
                     uv_channel=int(opts.c_uv),
+                    rain_channel=opts.c_rain if opts.c_rain is not None else int(opts.c_iss),
                     rf_sensitivity=int(opts.rfs),
                     afc=opts.afc,
                     station_type=opts.station_type) as s:
