@@ -4,7 +4,7 @@ The entries follow the driver version logged at startup (`driver version is YYYY
 
 ## 2026120701, 2026-12-07
 
-The sensor conversions follow the Davis console.
+Many conversion routines have been enhanced to align better with original receivers and consoles.
 
 - Fixed: the rain counter restarting at 0x80 after a transmitter reset was counted as up to 127 tips; the tips since the restart are counted now. A jump of 81 tips or more is ignored and logged.
 - Fixed: soil moisture was temperature-compensated too weakly: up to 57 cb low at 5 °C and 23 cb high at 35 °C. It is the console's formula now, 0-200 cb in whole numbers.
