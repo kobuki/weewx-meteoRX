@@ -1053,7 +1053,7 @@ class Meteostick:
                         data['rain_count'] = rain_count_raw
                         dbg_parse(2, "rain_count_raw=0x%02x" % rain_count_raw)
                 elif message_type == 3:
-                    # sent by some ISS in every 60th slot; the console ignores it
+                    # sent by the Vantage Vue ISS in every 60th slot; the console ignores it
                     dbg_parse(3, "message type 3 ignored: %s" % _fmt(pkt[1:6]))
                 else:
                     # unknown message type

@@ -22,7 +22,7 @@ Many conversion routines have been enhanced to align better with original receiv
 - Changed: UV index is raw / 51.125 as on the console (was raw / 50, 2.2 % higher).
 - Changed: leaf wetness is the console's 0-15 in whole steps; raw values below 100 are no sensor.
 - Changed: no-sensor and range limits as on the console: UV from raw 1015, solar from raw 4060, humidity from raw 1001 on current sensors.
-- Changed: message type 3, which some ISS send in every 60th slot, is logged at debug level and ignored as on the console.
+- Changed: message type 3, which the Vantage Vue ISS sends in every 60th slot, is logged at debug level and ignored as on the console.
 - Changed: the wind speed correction is calculated in the driver from 16 direction points and its low-speed term; windcal.dat is no longer installed or read (the corrected speeds are the same). A windcal.dat left from an earlier version is not used and can be deleted.
 
 ## 2026112401, 2026-11-24
