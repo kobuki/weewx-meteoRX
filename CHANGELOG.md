@@ -2,6 +2,11 @@
 
 The entries follow the driver version logged at startup (`driver version is YYYYMMDDNN`).
 
+## 2026121901, 2026-12-19
+
+- Fixed: with `station_type = vue`, the Vue's message type 6 (it has no solar sensor) gave a constant solar radiation of 1.76 W/m²; message types 4 and 6 are ignored for the Vue.
+- Changed: the Vue wind direction is decoded from 9 bits (byte 2 and bit 1 of byte 4) and rounded to whole degrees 1-360, with 360 for north (was 8 bits, unrounded, 0.3-358.9).
+
 ## 2026120701, 2026-12-07
 
 Many conversion routines have been enhanced to align better with original receivers and consoles.

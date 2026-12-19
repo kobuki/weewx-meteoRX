@@ -66,6 +66,24 @@ def main():
                                (79, 92, 81), (80, 92, 82), (0, 167, 0), (255, 0, 255), (255, 167, 255)):
         check('%d mph at %d deg -> %d' % (raw_mph, deg, want), ec(raw_mph, deg) == want, ec(raw_mph, deg))
 
+    print("Vantage Vue (station_type vue), payloads from a Vue ISS")
+    vue = Meteostick(port='/dev/null', iss_channel=1, station_type='vue', solar_channel=-1, uv_channel=-1)
+    dv = Meteostick.calc_wind_dir_vue
+    for raw9, want in ((0, 360), (1, 1), (256, 180), (511, 359), (190, 134)):
+        check('vue raw9 %d -> %d deg' % (raw9, want), dv(raw9) == want, dv(raw9))
+    d = vue.parse_readings(make_line([0x24, 0x01, 0x5F, 0xCE, 0x83, 0x08], channel=1), rpt)
+    check('vue wind uses byte 4 bit 1 (raw9 191)', d.get('wind_dir') == 134, d.get('wind_dir'))
+    check('vue wind speed uncorrected', abs(d.get('wind_speed', 0) - 0.44704) < 1e-4, d.get('wind_speed'))
+    check('vue supercap 826 / 300', abs(d.get('supercap_volt', 0) - 826 / 300.0) < 1e-9, d.get('supercap_volt'))
+    d = vue.parse_readings(make_line([0x74, 0x00, 0xB4, 0x5C, 0x43, 0x00], channel=1), rpt)
+    check('vue solar cell 369 / 300', abs(d.get('solar_power', 0) - 369 / 300.0) < 1e-9, d.get('solar_power'))
+    d = vue.parse_readings(make_line([0x64, 0x01, 0x3C, 0x00, 0x43, 0x01], channel=1), rpt)
+    check('vue type 6 (00 43) gives no solar radiation', 'solar_radiation' not in d, d.get('solar_radiation'))
+    d = stick.parse_readings(make_line([0x64, 0x01, 0x3C, 0x00, 0x43, 0x01], channel=1), rpt)
+    check('vp2 type 6 (00 43) still decoded', 'solar_radiation' in d, d.get('solar_radiation'))
+    d = vue.parse_readings(make_line([0x44, 0x01, 0x3C, 0x12, 0x45, 0x00], channel=1), rpt)
+    check('vue type 4 gives no uv', 'uv' not in d, d.get('uv'))
+
     print("outside temperature (msg type 8), digital sensor")
     line = make_line([0x80, 0x00, 0x00, 0x33, 0x8D, 0x00], channel=1)
     d = stick.parse_readings(line, rpt)

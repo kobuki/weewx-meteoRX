@@ -60,7 +60,7 @@ import weewx.wxformulas
 from weewx.crc16 import crc16
 
 DRIVER_NAME = 'Meteostick'
-DRIVER_VERSION = '2026120701'
+DRIVER_VERSION = '2026121901'
 
 # minimum weewx version this driver supports
 REQUIRED_WEEWX = "5.0"
@@ -869,8 +869,8 @@ class Meteostick:
                         wind_dir_raw9 = wind_dir_raw * 2 + ((wind_byte4 >> 1) & 1)
                         wind_dir_pro = self.calc_wind_dir_pro(wind_dir_raw9)
 
-                        # Vantage Vue
-                        wind_dir_vue = wind_dir_raw * 1.40625 + 0.3
+                        # Vantage Vue: the same 9 bits, 360 / 512 degrees per step
+                        wind_dir_vue = self.calc_wind_dir_vue(wind_dir_raw9)
 
                         # wind speed correction by raw speed and direction
                         wind_speed_ec = self.calc_wind_speed_ec(wind_speed_raw, wind_dir_pro)
@@ -910,7 +910,8 @@ class Meteostick:
                     # message examples:
                     # I 103 40 00 00 12 45 00 B5 2A  -78 2562444 -24
                     # I 103 41 0 DE FF C3 0 A9 8D  -65 2624976 -38 (no sensor)
-                    if data['channel'] == self.channels['uv'] or self.channels['uv'] == -1:
+                    # the Vue has no UV sensor
+                    if station_type != 'vue' and (data['channel'] == self.channels['uv'] or self.channels['uv'] == -1):
                         uv_raw = ((pkt[3] << 2) + (pkt[4] >> 6)) & 0x3FF
                         if uv_raw < 0x3F7:  # the console's limit; 0x3FF = no sensor
                             data['uv'] = uv_raw / 51.125  # the console's 160 / 818 in 0.1 UV index
@@ -955,7 +956,9 @@ class Meteostick:
                     # message examples
                     # I 104 61 0 DB 0 43 0 F4 3B  -66 2624972 121
                     # I 104 60 0 0 FF C5 0 79 DA  -77 2562444 137 (no sensor)
-                    if data['channel'] == self.channels['solar'] or self.channels['solar'] == -1:
+                    # the Vue has no solar sensor and sends 00 4x
+                    if station_type != 'vue' and (data['channel'] == self.channels['solar']
+                                                  or self.channels['solar'] == -1):
                         sr_raw = (pkt[3] << 4) + (pkt[4] >> 4)  # 12 bits
                         if sr_raw < 0xFDC:  # the console's limit
                             data['solar_radiation'] = sr_raw * 1800.0 / 4096
@@ -1132,6 +1135,11 @@ class Meteostick:
         if raw9 >= 510:
             return 355
         return int((raw9 - 1) / 509.4 * 344.0 + 8.0 + 0.5)
+
+    @staticmethod
+    def calc_wind_dir_vue(raw9):
+        """Vantage Vue wind direction in whole degrees 1-360 from the 9-bit raw value"""
+        return int(raw9 * 360.0 / 512 + 0.5) or 360
 
     @staticmethod
     def calc_wind_speed_ec(raw_mph, wind_dir):
